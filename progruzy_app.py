@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PROGRUZ TARAYICI — Flashscore / Soccerstand Oran Hareketi, Otomatik Tahmin ve ROI Analizi
-Streamlit Cloud ve mobil tarayıcı uyumlu tek dosyalık Türkçe sürüm (v3).
+PROGRUZ TARAYICI — Flashscore / Soccerstand Oran Hareketi, Türkiye İddaa Tahmin & ROI Analizi
+Streamlit Cloud ve mobil tarayıcı uyumlu tek dosyalık Türkçe sürüm (v4).
 """
 import csv
 import datetime as dt
 import html
 import io
 import json
+import math
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -150,9 +151,9 @@ def format_outcome_label(mk, ln, idx):
     base = OUTCOME_NAME[mk][idx]
     if not ln:
         if mk == "1X2":
-            return ["MS 1", "MS X", "MS 2"][idx]
+            return ["MS 1", "MS 0", "MS 2"][idx]
         if mk == "12":
-            return ["Ev Kazanır (1)", "Dep Kazanır (2)"][idx]
+            return ["MS 1", "MS 2"][idx]
         return base
     if mk in ("HC", "HCS"):
         L = num(ln)
@@ -164,11 +165,146 @@ def format_outcome_label(mk, ln, idx):
     return f"{base} {ln}"
 
 
+def to_iddaa_pick(sport_key, mk, ln, idx):
+    """Asya/uluslararası bahis tercihini Türkiye İddaa karşılığına çevirir -> (tahmin, açıklama)."""
+    if mk == "1X2":
+        return [
+            ("MS 1", "Ev sahibi kazanır"),
+            ("MS 0", "Maç berabere biter"),
+            ("MS 2", "Deplasman kazanır"),
+        ][idx]
+
+    if mk == "12":
+        if sport_key in OT_SPORTS:
+            return (f"MS {idx + 1} (Uzatma Dahil)", "Ev sahibi kazanır" if idx == 0 else "Deplasman kazanır")
+        return (f"MS {idx + 1}", "Ev sahibi kazanır" if idx == 0 else "Deplasman kazanır")
+
+    if mk == "BTTS":
+        return ("KG Var", "İki takım da gol atar") if idx == 0 else ("KG Yok", "En az bir takım gol atamaz")
+
+    L = num(ln)
+    if L is None:
+        return (format_outcome_label(mk, ln, idx), "")
+
+    # Alt / Üst
+    if mk == "TOTAL":
+        unit = "gol" if sport_key == "football" else ("sayı" if sport_key in ("basketball", "volleyball", "handball") else "oyun")
+        frac = L - math.floor(L)
+        if abs(frac - 0.5) < 1e-6:
+            if idx == 0:
+                return (f"{L:g} Üst", f"Toplam en az {int(math.ceil(L))} {unit}")
+            return (f"{L:g} Alt", f"Toplam en fazla {int(math.floor(L))} {unit}")
+
+        if sport_key == "football":
+            if abs(frac) < 1e-6:  # Tam sayı barem (2, 3, 4)
+                n_int = int(round(L))
+                if idx == 0:
+                    safe = max(0.5, n_int - 0.5)
+                    return (f"{safe:g} Üst (veya {n_int + 0.5:g} Üst)", f"Asya Üst {n_int} (tam {n_int} golde iade)")
+                risky = max(0.5, n_int - 0.5)
+                return (f"{n_int + 0.5:g} Alt (veya {risky:g} Alt)", f"Asya Alt {n_int} (tam {n_int} golde iade)")
+            if frac < 0.5:  # .25 barem
+                base_n = math.floor(L)
+                if idx == 0:
+                    return (f"{base_n + 0.5:g} Üst", f"Asya Üst {L:g} (güvenli: {max(0.5, base_n - 0.5):g} Üst)")
+                return (f"{base_n + 0.5:g} Alt", f"Asya Alt {L:g} (en yakın İddaa baremi)")
+            # .75 barem
+            base_n = math.floor(L)
+            if idx == 0:
+                return (f"{base_n + 0.5:g} Üst", f"Asya Üst {L:g} (en yakın İddaa baremi)")
+            return (f"{base_n + 0.5:g} Alt (veya {base_n + 1.5:g} Alt)", f"Asya Alt {L:g}")
+
+        return (f"{L:g} Üst" if idx == 0 else f"{L:g} Alt", "")
+
+    # Handikaplar
+    side_l = L if idx == 0 else -L
+    s = "1" if idx == 0 else "2"
+
+    if mk == "HCS":
+        return (f"Set Handikap {s} ({fmt_signed(side_l)})", "Set farkı handikabı")
+
+    if sport_key != "football":
+        return (f"Handikaplı MS {s} ({fmt_signed(side_l)})", "İddaa 2 ihtimalli handikap")
+
+    # Futbol Asya Handikap -> Türkiye İddaa (HMS / ÇŞ / B.İade)
+    dc = "1-0" if idx == 0 else "0-2"
+    team_lbl = "Ev" if idx == 0 else "Dep"
+
+    def hms_pos_half(k_half):
+        k = int(round(k_half + 0.5))
+        if k <= 1:
+            return f"Çifte Şans {dc}"
+        return f"HMS {k}:0 → 1" if idx == 0 else f"HMS 0:{k} → 2"
+
+    def hms_neg_half(k_half):
+        k = int(round(abs(k_half) - 0.5))
+        if k <= 0:
+            return f"MS {s}"
+        return f"HMS 0:{k} → 1" if idx == 0 else f"HMS {k}:0 → 2"
+
+    if abs(side_l) < 1e-6:
+        return (
+            f"Beraberlikte İade {s}",
+            f"{team_lbl} kazanır, beraberlikte iade (alternatif: Çifte Şans {dc})",
+        )
+
+    if side_l > 0:
+        if abs((side_l - 0.5) - round(side_l - 0.5)) < 1e-6:
+            k = int(round(side_l + 0.5))
+            if k == 1:
+                return (f"Çifte Şans {dc}", f"{team_lbl} yenilmezse kazanır (veya HMS {'1:0 → 1' if idx == 0 else '0:1 → 2'})")
+            return (hms_pos_half(side_l), f"{team_lbl} en fazla {k - 1} farkla yenilse bile kazanır")
+
+        if abs(side_l - 0.25) < 1e-6:
+            return (f"Çifte Şans {dc}", f"Güvenli karşılık · yüksek oran: Beraberlikte İade {s}")
+
+        safe_half = math.floor(side_l + 0.5) + 0.5
+        alt_half = safe_half - 1.0
+        alt_str = hms_pos_half(alt_half) if alt_half >= 0.5 else f"Beraberlikte İade {s}"
+        k_safe = int(round(safe_half + 0.5))
+        return (
+            hms_pos_half(safe_half),
+            f"{team_lbl} {k_safe - 1} farkla yenilse bile kazanır (yüksek oran: {alt_str})",
+        )
+
+    # side_l < 0
+    a = abs(side_l)
+    if abs((a - 0.5) - round(a - 0.5)) < 1e-6:
+        k = int(round(a - 0.5))
+        if k == 0:
+            return (f"MS {s}", f"{team_lbl} doğrudan kazanır")
+        return (hms_neg_half(side_l), f"{team_lbl} en az {k + 1} farkla kazanmalı")
+
+    if abs(a - 0.25) < 1e-6:
+        return (f"Beraberlikte İade {s}", f"Güvenli karşılık · yüksek oran: MS {s}")
+
+    safe_neg = -(math.ceil(a - 0.5) - 0.5)
+    risky_neg = safe_neg - 1.0
+    return (
+        hms_neg_half(safe_neg),
+        f"Güvenli İddaa karşılığı (yüksek oran: {hms_neg_half(risky_neg)})",
+    )
+
+
 def prob_shift(o, c):
     """Örtük olasılık değişimi (% puan): pozitif = oran düşüşü (olasılık artışı)."""
     if not o or not c or o <= 1.0 or c <= 1.0:
         return 0.0
     return (1.0 / c - 1.0 / o) * 100.0
+
+
+def calc_confidence_score(dp, rel_pct, consensus, opp_rise, cur_odds):
+    """Saturasyon kontrollü 0–98 güven skoru (99 yığılmasını önler)."""
+    dp_pts = 48.0 * (dp / (dp + 12.0))
+    rel_pts = 10.0 * (max(0.0, rel_pct) / (max(0.0, rel_pct) + 25.0))
+    score = 20.0 + dp_pts + rel_pts
+    if consensus:
+        score += 16.0
+    if opp_rise:
+        score += 5.0
+    if 1.55 <= cur_odds <= 2.40:
+        score += 3.0
+    return int(round(max(1.0, min(98.0, score))))
 
 
 # ========================================================== FLASHSCORE PARSER
@@ -636,6 +772,7 @@ def filter_matches(sport_key, leagues, rise=None, fall=None, markets=None, tz=3)
                 won = evaluate_cell(sport_key, mk, ln, i, m["hs"], m["as"]) if fin else None
                 diff = c - o
                 pct = ((c - o) / o * 100.0) if o else 0.0
+                iddaa_pick, _ = to_iddaa_pick(sport_key, mk, ln, i)
                 rows.append(
                     {
                         "sport": SPORT_TITLE[sport_key],
@@ -647,6 +784,7 @@ def filter_matches(sport_key, leagues, rise=None, fall=None, markets=None, tz=3)
                         "market": MARKET_NAME[mk],
                         "line": ln or "",
                         "outcome": format_outcome_label(mk, ln, i),
+                        "iddaa": iddaa_pick,
                         "open": o,
                         "cur": c,
                         "diff": diff,
@@ -711,19 +849,13 @@ def generate_auto_predictions(
                 if dp < min_dp:
                     return
                 rel_drop = ((o - c) / o) * 100.0
-                score = min(45.0, dp * 5.0) + min(15.0, max(0.0, rel_drop) * 0.75)
-                if consensus:
-                    score += 25.0
-                if opp_rise:
-                    score += 10.0
-                if 1.55 <= c <= 2.40:
-                    score += 5.0
-                score_int = int(round(max(0.0, min(99.0, score))))
+                score_int = calc_confidence_score(dp, rel_drop, consensus, opp_rise, c)
                 if only_consensus and not consensus:
                     return
                 if score_int < min_score:
                     return
                 won = evaluate_cell(sport_key, mk, ln, idx, m["hs"], m["as"]) if fin else None
+                iddaa_pick, iddaa_note = to_iddaa_pick(sport_key, mk, ln, idx)
                 cands.append(
                     {
                         "id": m["id"],
@@ -739,6 +871,8 @@ def generate_auto_predictions(
                         "market": MARKET_NAME[mk],
                         "line": ln or "",
                         "outcome": format_outcome_label(mk, ln, idx),
+                        "iddaa": iddaa_pick,
+                        "iddaa_note": iddaa_note,
                         "open": o,
                         "cur": c,
                         "dp": dp,
@@ -801,14 +935,13 @@ def generate_auto_predictions(
             for ln in check_tot_lines:
                 o_ov, c_ov = tot_lines[ln][0]
                 o_un, c_un = tot_lines[ln][1]
-                # Üst
                 reasons_ov = [f"Üst {ln} düşüşü"]
                 if btts_yes_drop:
                     reasons_ov.append("KG Var paralel düşüş")
                 if c_un > o_un:
                     reasons_ov.append("Alt yükselişte")
                 add_drop_cand("TOTAL", ln, 0, o_ov, c_ov, btts_yes_drop, c_un > o_un, reasons_ov, "Gol Yüklenmesi")
-                # Alt
+
                 reasons_un = [f"Alt {ln} düşüşü"]
                 if btts_no_drop:
                     reasons_un.append("KG Yok paralel düşüş")
@@ -834,7 +967,7 @@ def generate_auto_predictions(
                     reasons_n.append("KG Var yükselişte")
                 add_drop_cand("BTTS", None, 1, o_n, c_n, tot_under_drop, c_y > o_y, reasons_n, "KG Yok Yüklenmesi")
 
-            # 5) Tuzak Favori Karşıtı (Sert yükselen favori -> Rakip Ana Handikap)
+            # 5) Tuzak Favori Karşıtı
             if include_traps and side_mk and hc_main_ln:
                 away_idx = 2 if side_mk == "1X2" else 1
                 for fav_side, s_idx in ((0, 0), (1, away_idx)):
@@ -849,14 +982,8 @@ def generate_auto_predictions(
                             continue
                         hc_fav_rise = hc_lines[hc_main_ln][fav_side][1] > hc_lines[hc_main_ln][fav_side][0]
                         dog_drop = dog_c < dog_o
-                        score = min(45.0, trap_dp * 5.0) + min(15.0, ((fav_c - fav_o) / fav_o) * 40.0)
-                        if hc_fav_rise:
-                            score += 25.0
-                        if dog_drop:
-                            score += 10.0
-                        if 1.55 <= dog_c <= 2.40:
-                            score += 5.0
-                        score_int = int(round(max(0.0, min(99.0, score))))
+                        rel_rise = ((fav_c - fav_o) / fav_o) * 100.0
+                        score_int = calc_confidence_score(trap_dp, rel_rise, hc_fav_rise, dog_drop, dog_c)
                         if only_consensus and not hc_fav_rise:
                             continue
                         if score_int < min_score:
@@ -867,6 +994,7 @@ def generate_auto_predictions(
                         if dog_drop:
                             reasons.append("Rakip handikap düşüşte")
                         won = evaluate_cell(sport_key, hc_key, hc_main_ln, dog_side, m["hs"], m["as"]) if fin else None
+                        iddaa_pick, iddaa_note = to_iddaa_pick(sport_key, hc_key, hc_main_ln, dog_side)
                         cands.append(
                             {
                                 "id": m["id"],
@@ -882,6 +1010,8 @@ def generate_auto_predictions(
                                 "market": MARKET_NAME[hc_key],
                                 "line": hc_main_ln,
                                 "outcome": format_outcome_label(hc_key, hc_main_ln, dog_side),
+                                "iddaa": iddaa_pick,
+                                "iddaa_note": iddaa_note,
                                 "open": dog_o,
                                 "cur": dog_c,
                                 "dp": trap_dp,
@@ -918,7 +1048,8 @@ def build_csv(rows):
             "Deplasman",
             "Market",
             "Barem",
-            "Tercih",
+            "Asya Tercih",
+            "Türkiye İddaa",
             "Yön",
             "Açılış Oran",
             "Güncel Oran",
@@ -938,6 +1069,7 @@ def build_csv(rows):
                 r["market"],
                 r["line"],
                 r["outcome"],
+                r["iddaa"],
                 r["dir"],
                 f"{r['open']:.2f}".replace(".", ","),
                 f"{r['cur']:.2f}".replace(".", ","),
@@ -961,8 +1093,9 @@ def build_auto_csv(preds):
             "Lig",
             "Saat",
             "Maç",
-            "Market",
-            "Tahmin",
+            "Türkiye İddaa Tahmini",
+            "İddaa Açıklaması",
+            "Asya Referans",
             "Açılış",
             "Güncel",
             "Olasılık Kayması (%)",
@@ -981,7 +1114,8 @@ def build_auto_csv(preds):
                 p["league"],
                 p["time"],
                 p["match"],
-                p["market"],
+                p["iddaa"],
+                p["iddaa_note"],
                 p["outcome"],
                 f"{p['open']:.2f}".replace(".", ","),
                 f"{p['cur']:.2f}".replace(".", ","),
@@ -1026,12 +1160,12 @@ def make_demo(sport_key):
                         "Aston Villa",
                         "Chelsea",
                         {
-                            "1X2": [o(4.20, 3.80), o(3.60, 3.70), o(1.55, 1.88)],
+                            "1X2": [o(4.20, 3.80), o(3.60, 3.70), o(1.45, 1.88)],
                             "TOTAL": {
                                 "1.5": [o(1.30, 1.25), o(3.60, 3.80)],
                                 "2.5": [o(2.05, 2.10), o(1.85, 1.82)],
                             },
-                            "HC": {"0.5": [o(2.05, 1.84), o(1.80, 2.02)]},
+                            "HC": {"0.5": [o(2.40, 1.84), o(1.60, 2.02)]},
                             "BTTS": [o(1.80, 1.91), o(1.90, 1.85)],
                         },
                         "3",
@@ -1046,7 +1180,7 @@ def make_demo(sport_key):
                         {
                             "1X2": [o(3.60, 3.95), o(4.06, 4.06), o(2.53, 1.91)],
                             "TOTAL": {"2.5": [o(1.95, 2.10), o(1.90, 1.82)]},
-                            "HC": {"0": [o(2.25, 2.50), o(1.72, 1.55)]},
+                            "HC": {"0": [o(2.25, 2.50), o(2.45, 1.75)]},
                             "BTTS": [o(1.70, 1.75), o(2.00, 1.97)],
                         },
                         "3",
@@ -1069,7 +1203,7 @@ def make_demo(sport_key):
                                 "2.5": [o(2.68, 1.63), o(1.45, 2.43)],
                                 "3.5": [o(4.50, 3.00), o(1.20, 1.40)],
                             },
-                            "HC": {"-1": [o(2.15, 2.15), o(1.77, 1.77)]},
+                            "HC": {"1.25": [o(2.50, 1.82), o(1.55, 2.05)]},
                             "BTTS": [o(1.95, 1.65), o(1.85, 2.25)],
                         },
                         "3",
@@ -1260,7 +1394,7 @@ def render_match_card(m, tz, hl_set=None):
 
 def render_prediction_card(p):
     pts = p["score_pts"]
-    tier_cls = "tier-hi" if pts >= 75 else ("tier-mid" if pts >= 60 else "tier-lo")
+    tier_cls = "tier-hi" if pts >= 78 else ("tier-mid" if pts >= 65 else "tier-lo")
     cons_badge = '<span class="tag-cons">✅ Çift Onaylı</span>' if p["consensus"] else '<span class="tag-single">Tek Market</span>'
     trap_badge = '<span class="tag-trap">⚠️ Tuzak Karşıtı</span>' if "Tuzak" in p["signal"] else f'<span class="tag-sig">{html.escape(p["signal"])}</span>'
     res_badge = ""
@@ -1271,6 +1405,10 @@ def render_prediction_card(p):
     elif p["match_score"] != "-":
         res_badge = f'<span class="tag-pend">⏳ {html.escape(p["match_score"])}</span>'
 
+    show_asian = p["iddaa"] != p["outcome"]
+    asian_html = f'<span class="tag-asian">Asya: {html.escape(p["outcome"])}</span>' if show_asian else ""
+    note_html = f'<div class="p-iddaa-note">📌 {html.escape(p["iddaa_note"])}</div>' if p.get("iddaa_note") else ""
+
     st.markdown(
         f"""
         <div class="p-card {tier_cls}">
@@ -1280,11 +1418,12 @@ def render_prediction_card(p):
           </div>
           <div class="p-match">{html.escape(p["home"])} — {html.escape(p["away"])}</div>
           <div class="p-pick-row">
-            <span class="p-pick">🎯 {html.escape(p["outcome"])}</span>
+            <span class="p-pick">🇹🇷 {html.escape(p["iddaa"])}</span>
             <span class="p-odds">{p["open"]:.2f} → <b>{p["cur"]:.2f}</b> <small>(ΔP +{p["dp"]:.1f}%)</small></span>
             {res_badge}
           </div>
-          <div class="p-tags">{cons_badge} {trap_badge}</div>
+          {note_html}
+          <div class="p-tags">{cons_badge} {trap_badge} {asian_html}</div>
           <div class="p-reason">{html.escape(p["reasons"])}</div>
         </div>
         """,
@@ -1295,7 +1434,7 @@ def render_prediction_card(p):
 # ========================================================== STREAMLIT ARAYÜZÜ
 def main():
     st.set_page_config(
-        page_title="Progruz Oran & Tahmin Tarayıcı",
+        page_title="Progruz — İddaa Oran & Tahmin Tarayıcı",
         page_icon="📉",
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -1391,10 +1530,11 @@ def main():
             flex-wrap: wrap;
             align-items: center;
             gap: 8px;
-            margin-bottom: 7px;
+            margin-bottom: 5px;
         }
         .p-pick {
-            background: #1f3b5c;
+            background: #1b4332;
+            border: 1px solid #2ecc71;
             color: #ffffff;
             padding: 4px 10px;
             border-radius: 6px;
@@ -1402,10 +1542,12 @@ def main():
             font-size: 0.88rem;
         }
         .p-odds { color: #d5e2f5; font-size: 0.86rem; }
+        .p-iddaa-note { color: #c7d9f2; font-size: 0.80rem; margin-bottom: 6px; }
         .p-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 5px; }
         .tag-cons { background: #143d2b; color: #52e09b; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; font-weight: 600; }
         .tag-single { background: #223047; color: #9ab0cc; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; }
         .tag-sig { background: #1e2d47; color: #8ab4f8; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; }
+        .tag-asian { background: #263147; color: #cbd6e6; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; }
         .tag-trap { background: #472b15; color: #ffb74d; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; font-weight: 600; }
         .tag-win { background: #143d2b; color: #2ecc71; padding: 2px 8px; border-radius: 5px; font-size: 0.8rem; font-weight: 700; }
         .tag-lose { background: #42181d; color: #ff6b6b; padding: 2px 8px; border-radius: 5px; font-size: 0.8rem; font-weight: 700; }
@@ -1416,8 +1558,8 @@ def main():
         unsafe_allow_html=True,
     )
 
-    st.title("📉 Progruz — Oran Hareketi & Otomatik Tahmin")
-    st.caption("Flashscore / Soccerstand açılış–güncel oran kaymalarını analiz eder, konsensüs tahminleri üretir ve ROI hesaplar.")
+    st.title("📉 Progruz — İddaa Oran & Otomatik Tahmin")
+    st.caption("Flashscore oran kaymalarını tarar, Türkiye İddaa (HMS / Çifte Şans / B.İade) karşılıklarını üretir ve ROI hesaplar.")
 
     if "cache" not in st.session_state:
         st.session_state["cache"] = {}
@@ -1526,7 +1668,7 @@ def main():
     st.caption(f"Aktif veri: **{sport_label}** | {day_labels[day_off]} | Toplam **{total_loaded}** maç{mode_tag}")
 
     tab_auto, tab_filter, tab_all = st.tabs(
-        ["🤖 Otomatik Tahminler", "🎯 Manuel Filtre & ROI", "📋 Tüm Maçlar"]
+        ["🤖 İddaa Tahminleri", "🎯 Manuel Filtre & ROI", "📋 Tüm Maçlar"]
     )
 
     # ====================================================== SEKME 1: OTOMATİK TAHMİNLER
@@ -1540,7 +1682,7 @@ def main():
             with a3:
                 min_dp = st.slider("Min. Olasılık Kayması (ΔP %)", 1.0, 20.0, 4.0, 0.5)
             with a4:
-                min_score = st.slider("Min. Güven Puanı", 20, 90, 55, 5)
+                min_score = st.slider("Min. Güven Puanı", 30, 90, 55, 5)
 
             o1, o2, o3, o4 = st.columns(4)
             with o1:
@@ -1590,9 +1732,9 @@ def main():
             m4.metric("Oto-ROI (Güncel)", f"{roi:+.1f}%" if roi is not None else "-")
 
             st.download_button(
-                "📥 Otomatik Tahminleri CSV (Excel) Olarak İndir",
+                "📥 İddaa Tahminlerini CSV (Excel) Olarak İndir",
                 data=build_auto_csv(preds),
-                file_name=f"progruz_oto_tahmin_{sport_key}_{day_off:+d}.csv",
+                file_name=f"progruz_iddaa_{sport_key}_{day_off:+d}.csv",
                 mime="text/csv",
                 use_container_width=True,
             )
@@ -1617,10 +1759,10 @@ def main():
                             "Onay": "✅ Çift" if p["consensus"] else "Tek",
                             "Saat": p["time"],
                             "Maç": p["match"],
-                            "Tahmin": p["outcome"],
+                            "İddaa Tahmini": p["iddaa"],
+                            "Asya Ref.": p["outcome"],
                             "Oran": f"{p['open']:.2f} → {p['cur']:.2f}",
                             "ΔP": f"+{p['dp']:.1f}%",
-                            "Sinyal": p["signal"],
                             "Skor": p["match_score"],
                             "Sonuç": res_icon,
                         }
@@ -1628,8 +1770,8 @@ def main():
                 st.dataframe(tbl, use_container_width=True, hide_index=True)
 
             st.caption(
-                "Not: Çeyrek handikaplar (.25 / .75) ve iade (push) sonuçları isabet/ROI sayımına dahil edilmez. "
-                "Yüksek güven puanlı maçlarda son karar öncesi kadro eksiklerini kontrol etmeniz önerilir."
+                "Not: Gösterilen oranlar uluslararası referans oranlardır; İddaa'da HMS / Çifte Şans oranlarını kupon öncesi kontrol edin. "
+                "Çeyrek handikap (.25 / .75) ve iade sonuçları ROI sayımına dahil edilmez."
             )
 
     # ====================================================== SEKME 2: MANUEL FİLTRE & ROI
@@ -1697,7 +1839,7 @@ def main():
                         hl_map[m["id"]] = hits
 
         if not fcfg:
-            st.info("Özel oran aralığı girdiğinizde eşleşen hareketler ve ROI istatistikleri burada görünür.")
+            st.info("Özel oran aralığı girdiğinizde eşleşen hareketler, İddaa karşılıkları ve ROI istatistikleri burada görünür.")
         elif not rows:
             st.warning("Girdiğiniz kriterlere uyan oran hareketi bulunamadı.")
         else:
@@ -1729,8 +1871,8 @@ def main():
                         "Saat": r["time"],
                         "Lig": r["league"],
                         "Maç": r["match"],
-                        "Market": r["market"],
-                        "Tercih": r["outcome"],
+                        "İddaa Tahmini": r["iddaa"],
+                        "Asya Ref.": r["outcome"],
                         "Hareket": f"{dir_icon} {r['open']:.2f} → {r['cur']:.2f}",
                         "Fark": f"{r['diff']:+.2f} (%{r['pct']:+.0f})",
                         "Skor": r["score"],
