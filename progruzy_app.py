@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PROGRUZ TARAYICI — Flashscore / Soccerstand Oran Hareketi ve ROI Analizi
-Streamlit Cloud ve mobil tarayıcı uyumlu tek dosyalık Türkçe sürüm (v2: 1X2 & Handikap düzeltmeli).
+PROGRUZ TARAYICI — Flashscore / Soccerstand Oran Hareketi, Otomatik Tahmin ve ROI Analizi
+Streamlit Cloud ve mobil tarayıcı uyumlu tek dosyalık Türkçe sürüm (v3).
 """
 import csv
 import datetime as dt
@@ -149,13 +149,26 @@ def default_line(lines):
 def format_outcome_label(mk, ln, idx):
     base = OUTCOME_NAME[mk][idx]
     if not ln:
+        if mk == "1X2":
+            return ["MS 1", "MS X", "MS 2"][idx]
+        if mk == "12":
+            return ["Ev Kazanır (1)", "Dep Kazanır (2)"][idx]
         return base
     if mk in ("HC", "HCS"):
         L = num(ln)
+        prefix = "Set H" if mk == "HCS" else "H"
         if L is not None:
             side_l = fmt_signed(L if idx == 0 else -L)
-            return f"{base} ({side_l})"
-    return f"{base} ({ln})"
+            return f"{prefix}{base} ({side_l})"
+        return f"{prefix}{base} ({ln})"
+    return f"{base} {ln}"
+
+
+def prob_shift(o, c):
+    """Örtük olasılık değişimi (% puan): pozitif = oran düşüşü (olasılık artışı)."""
+    if not o or not c or o <= 1.0 or c <= 1.0:
+        return 0.0
+    return (1.0 / c - 1.0 / o) * 100.0
 
 
 # ========================================================== FLASHSCORE PARSER
@@ -321,7 +334,6 @@ def _group_totals(entries):
 
 
 def _group_handicap(entries, home_ids, away_ids):
-    """Ev sahibi baremine göre karşıt işaretli (Ev -1.5 / Dep +1.5) eşleştirme yapar."""
     groups_opp = {}
     groups_same = {}
     identified_any = False
@@ -347,13 +359,11 @@ def _group_handicap(entries, home_ids, away_ids):
     if out:
         return out
 
-    # Eğer büro iki tarafı da aynı işaretle gönderiyorsa yedek olarak kabul et
     if identified_any:
         out_same = {ln: pair for ln, pair in groups_same.items() if pair[0] and pair[1]}
         if out_same:
             return out_same
 
-    # Kimlik eşleşmesi hiç yoksa ham barem çiftine düş
     raw_g = {}
     for e in entries:
         hv, p = _line_val(e), _pair(e)
@@ -649,6 +659,253 @@ def filter_matches(sport_key, leagues, rise=None, fall=None, markets=None, tz=3)
     return rows, matched_ids
 
 
+# ========================================================== OTOMATİK TAHMİN MOTORU
+def generate_auto_predictions(
+    sport_key,
+    leagues,
+    tz=3,
+    min_odds=1.45,
+    max_odds=3.50,
+    min_dp=4.0,
+    min_score=55,
+    only_consensus=False,
+    include_traps=True,
+    status_mode="all",
+    one_per_match=True,
+):
+    preds = []
+
+    for lg in leagues:
+        for m in lg["matches"]:
+            if status_mode == "upcoming" and m["status"] != "1":
+                continue
+            if status_mode == "finished" and m["status"] != "3":
+                continue
+            odds = m.get("odds") or {}
+            if not odds:
+                continue
+
+            hc_key = "HCS" if (sport_key in ("tennis", "volleyball") and "HCS" in odds) else "HC"
+            hc_lines = odds.get(hc_key) or {}
+            hc_main_ln = default_line(hc_lines) if hc_lines else None
+            hc_home_drop = bool(hc_main_ln and hc_lines[hc_main_ln][0][1] < hc_lines[hc_main_ln][0][0])
+            hc_away_drop = bool(hc_main_ln and hc_lines[hc_main_ln][1][1] < hc_lines[hc_main_ln][1][0])
+
+            tot_lines = odds.get("TOTAL") or {}
+            tot_main_ln = default_line(tot_lines) if tot_lines else None
+            tot_over_drop = bool(tot_main_ln and tot_lines[tot_main_ln][0][1] < tot_lines[tot_main_ln][0][0])
+            tot_under_drop = bool(tot_main_ln and tot_lines[tot_main_ln][1][1] < tot_lines[tot_main_ln][1][0])
+
+            btts = odds.get("BTTS")
+            btts_yes_drop = bool(btts and btts[0][1] < btts[0][0])
+            btts_no_drop = bool(btts and btts[1][1] < btts[1][0])
+
+            side_mk = "1X2" if "1X2" in odds else ("12" if "12" in odds else None)
+            fin = m["status"] == "3"
+            cands = []
+
+            def add_drop_cand(mk, ln, idx, o, c, consensus, opp_rise, reasons, signal_type):
+                if c < min_odds or c > max_odds or c >= o:
+                    return
+                dp = prob_shift(o, c)
+                if dp < min_dp:
+                    return
+                rel_drop = ((o - c) / o) * 100.0
+                score = min(45.0, dp * 5.0) + min(15.0, max(0.0, rel_drop) * 0.75)
+                if consensus:
+                    score += 25.0
+                if opp_rise:
+                    score += 10.0
+                if 1.55 <= c <= 2.40:
+                    score += 5.0
+                score_int = int(round(max(0.0, min(99.0, score))))
+                if only_consensus and not consensus:
+                    return
+                if score_int < min_score:
+                    return
+                won = evaluate_cell(sport_key, mk, ln, idx, m["hs"], m["as"]) if fin else None
+                cands.append(
+                    {
+                        "id": m["id"],
+                        "sport": SPORT_TITLE[sport_key],
+                        "league": lg["name"],
+                        "time": fmt_time(m["ts"], tz),
+                        "ts": m["ts"],
+                        "status": m["status"],
+                        "home": m["home"],
+                        "away": m["away"],
+                        "match": f"{m['home']} - {m['away']}",
+                        "market_key": mk,
+                        "market": MARKET_NAME[mk],
+                        "line": ln or "",
+                        "outcome": format_outcome_label(mk, ln, idx),
+                        "open": o,
+                        "cur": c,
+                        "dp": dp,
+                        "score_pts": score_int,
+                        "consensus": consensus,
+                        "signal": signal_type,
+                        "reasons": " · ".join(reasons),
+                        "match_score": result_text(m),
+                        "won": won,
+                    }
+                )
+
+            # 1) Taraf (1X2 / 1-2)
+            if side_mk:
+                away_idx = 2 if side_mk == "1X2" else 1
+                for idx, is_home in ((0, True), (away_idx, False)):
+                    o, c = odds[side_mk][idx]
+                    opp_o, opp_c = odds[side_mk][away_idx if is_home else 0]
+                    opp_rise = opp_c > opp_o
+                    hc_conf = hc_home_drop if is_home else hc_away_drop
+                    reasons = ["Taraf oran düşüşü"]
+                    if hc_conf:
+                        reasons.append("Handikap paralel düşüş")
+                    if opp_rise:
+                        reasons.append("Rakip yükselişte")
+                    add_drop_cand(side_mk, None, idx, o, c, hc_conf, opp_rise, reasons, "Taraf Yüklenmesi")
+
+                if side_mk == "1X2":
+                    o, c = odds["1X2"][1]
+                    opp_rise = (odds["1X2"][0][1] > odds["1X2"][0][0]) or (odds["1X2"][2][1] > odds["1X2"][2][0])
+                    reasons = ["Beraberlik oran düşüşü"]
+                    if tot_under_drop:
+                        reasons.append("Alt baremi paralel düşüş")
+                    add_drop_cand("1X2", None, 1, o, c, tot_under_drop, opp_rise, reasons, "Beraberlik Yüklenmesi")
+
+            # 2) Ana Handikap (HC / HCS)
+            if hc_main_ln:
+                for idx in (0, 1):
+                    o, c = hc_lines[hc_main_ln][idx]
+                    opp_o, opp_c = hc_lines[hc_main_ln][1 - idx]
+                    opp_rise = opp_c > opp_o
+                    side_conf = False
+                    if side_mk:
+                        s_idx = 0 if idx == 0 else (2 if side_mk == "1X2" else 1)
+                        side_conf = odds[side_mk][s_idx][1] < odds[side_mk][s_idx][0]
+                    reasons = ["Ana handikap düşüşü"]
+                    if side_conf:
+                        reasons.append("1X2/1-2 paralel düşüş")
+                    if opp_rise:
+                        reasons.append("Karşı taraf yükselişte")
+                    add_drop_cand(hc_key, hc_main_ln, idx, o, c, side_conf, opp_rise, reasons, "Handikap Yüklenmesi")
+
+            # 3) Alt / Üst (Ana barem + Futbolda 2.5)
+            check_tot_lines = []
+            if tot_main_ln:
+                check_tot_lines.append(tot_main_ln)
+            if sport_key == "football" and "2.5" in tot_lines and "2.5" not in check_tot_lines:
+                check_tot_lines.append("2.5")
+
+            for ln in check_tot_lines:
+                o_ov, c_ov = tot_lines[ln][0]
+                o_un, c_un = tot_lines[ln][1]
+                # Üst
+                reasons_ov = [f"Üst {ln} düşüşü"]
+                if btts_yes_drop:
+                    reasons_ov.append("KG Var paralel düşüş")
+                if c_un > o_un:
+                    reasons_ov.append("Alt yükselişte")
+                add_drop_cand("TOTAL", ln, 0, o_ov, c_ov, btts_yes_drop, c_un > o_un, reasons_ov, "Gol Yüklenmesi")
+                # Alt
+                reasons_un = [f"Alt {ln} düşüşü"]
+                if btts_no_drop:
+                    reasons_un.append("KG Yok paralel düşüş")
+                if c_ov > o_ov:
+                    reasons_un.append("Üst yükselişte")
+                add_drop_cand("TOTAL", ln, 1, o_un, c_un, btts_no_drop, c_ov > o_ov, reasons_un, "Alt Yüklenmesi")
+
+            # 4) KG Var / Yok
+            if btts:
+                o_y, c_y = btts[0]
+                o_n, c_n = btts[1]
+                reasons_y = ["KG Var düşüşü"]
+                if tot_over_drop:
+                    reasons_y.append("Üst baremi paralel düşüş")
+                if c_n > o_n:
+                    reasons_y.append("KG Yok yükselişte")
+                add_drop_cand("BTTS", None, 0, o_y, c_y, tot_over_drop, c_n > o_n, reasons_y, "KG Yüklenmesi")
+
+                reasons_n = ["KG Yok düşüşü"]
+                if tot_under_drop:
+                    reasons_n.append("Alt baremi paralel düşüş")
+                if c_y > o_y:
+                    reasons_n.append("KG Var yükselişte")
+                add_drop_cand("BTTS", None, 1, o_n, c_n, tot_under_drop, c_y > o_y, reasons_n, "KG Yok Yüklenmesi")
+
+            # 5) Tuzak Favori Karşıtı (Sert yükselen favori -> Rakip Ana Handikap)
+            if include_traps and side_mk and hc_main_ln:
+                away_idx = 2 if side_mk == "1X2" else 1
+                for fav_side, s_idx in ((0, 0), (1, away_idx)):
+                    fav_o, fav_c = odds[side_mk][s_idx]
+                    if fav_o <= 1.75 and fav_c > fav_o:
+                        trap_dp = -prob_shift(fav_o, fav_c)
+                        if trap_dp < min_dp:
+                            continue
+                        dog_side = 1 - fav_side
+                        dog_o, dog_c = hc_lines[hc_main_ln][dog_side]
+                        if dog_c < min_odds or dog_c > max_odds:
+                            continue
+                        hc_fav_rise = hc_lines[hc_main_ln][fav_side][1] > hc_lines[hc_main_ln][fav_side][0]
+                        dog_drop = dog_c < dog_o
+                        score = min(45.0, trap_dp * 5.0) + min(15.0, ((fav_c - fav_o) / fav_o) * 40.0)
+                        if hc_fav_rise:
+                            score += 25.0
+                        if dog_drop:
+                            score += 10.0
+                        if 1.55 <= dog_c <= 2.40:
+                            score += 5.0
+                        score_int = int(round(max(0.0, min(99.0, score))))
+                        if only_consensus and not hc_fav_rise:
+                            continue
+                        if score_int < min_score:
+                            continue
+                        reasons = [f"Tuzak favori yükselişi ({fav_o:.2f}→{fav_c:.2f})"]
+                        if hc_fav_rise:
+                            reasons.append("Favori handikabı da yükseliyor")
+                        if dog_drop:
+                            reasons.append("Rakip handikap düşüşte")
+                        won = evaluate_cell(sport_key, hc_key, hc_main_ln, dog_side, m["hs"], m["as"]) if fin else None
+                        cands.append(
+                            {
+                                "id": m["id"],
+                                "sport": SPORT_TITLE[sport_key],
+                                "league": lg["name"],
+                                "time": fmt_time(m["ts"], tz),
+                                "ts": m["ts"],
+                                "status": m["status"],
+                                "home": m["home"],
+                                "away": m["away"],
+                                "match": f"{m['home']} - {m['away']}",
+                                "market_key": hc_key,
+                                "market": MARKET_NAME[hc_key],
+                                "line": hc_main_ln,
+                                "outcome": format_outcome_label(hc_key, hc_main_ln, dog_side),
+                                "open": dog_o,
+                                "cur": dog_c,
+                                "dp": trap_dp,
+                                "score_pts": score_int,
+                                "consensus": hc_fav_rise,
+                                "signal": "Tuzak Favori Karşıtı",
+                                "reasons": " · ".join(reasons),
+                                "match_score": result_text(m),
+                                "won": won,
+                            }
+                        )
+
+            if not cands:
+                continue
+            cands.sort(key=lambda x: (x["score_pts"], x["consensus"], x["dp"]), reverse=True)
+            if one_per_match:
+                preds.append(cands[0])
+            else:
+                preds.extend(cands[:2])
+
+    preds.sort(key=lambda x: (x["score_pts"], x["consensus"], x["dp"]), reverse=True)
+    return preds
+
+
 def build_csv(rows):
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
@@ -692,6 +949,51 @@ def build_csv(rows):
     return buf.getvalue().encode("utf-8-sig")
 
 
+def build_auto_csv(preds):
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(
+        [
+            "Güven Puanı",
+            "Çift Onay",
+            "Sinyal",
+            "Spor",
+            "Lig",
+            "Saat",
+            "Maç",
+            "Market",
+            "Tahmin",
+            "Açılış",
+            "Güncel",
+            "Olasılık Kayması (%)",
+            "Gerekçe",
+            "Skor",
+            "Sonuç",
+        ]
+    )
+    for p in preds:
+        w.writerow(
+            [
+                p["score_pts"],
+                "Evet" if p["consensus"] else "Hayır",
+                p["signal"],
+                p["sport"],
+                p["league"],
+                p["time"],
+                p["match"],
+                p["market"],
+                p["outcome"],
+                f"{p['open']:.2f}".replace(".", ","),
+                f"{p['cur']:.2f}".replace(".", ","),
+                f"{p['dp']:+.1f}".replace(".", ","),
+                p["reasons"],
+                p["match_score"],
+                {True: "Kazandı", False: "Kaybetti", None: ""}[p["won"]],
+            ]
+        )
+    return buf.getvalue().encode("utf-8-sig")
+
+
 # ========================================================== DEMO VERİLERİ
 def make_demo(sport_key):
     base = int(dt.datetime.now(dt.timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0).timestamp())
@@ -724,13 +1026,12 @@ def make_demo(sport_key):
                         "Aston Villa",
                         "Chelsea",
                         {
-                            "1X2": [o(4.20, 4.46), o(3.60, 3.70), o(1.70, 1.88)],
+                            "1X2": [o(4.20, 3.80), o(3.60, 3.70), o(1.55, 1.88)],
                             "TOTAL": {
                                 "1.5": [o(1.30, 1.25), o(3.60, 3.80)],
                                 "2.5": [o(2.05, 2.10), o(1.85, 1.82)],
-                                "3.5": [o(3.50, 3.60), o(1.30, 1.30)],
                             },
-                            "HC": {"-0.5": [o(1.80, 1.74), o(2.00, 2.04)]},
+                            "HC": {"0.5": [o(2.05, 1.84), o(1.80, 2.02)]},
                             "BTTS": [o(1.80, 1.91), o(1.90, 1.85)],
                         },
                         "3",
@@ -743,9 +1044,9 @@ def make_demo(sport_key):
                         "Liverpool",
                         "Manchester City",
                         {
-                            "1X2": [o(3.90, 3.90), o(4.06, 4.06), o(2.53, 1.91)],
+                            "1X2": [o(3.60, 3.95), o(4.06, 4.06), o(2.53, 1.91)],
                             "TOTAL": {"2.5": [o(1.95, 2.10), o(1.90, 1.82)]},
-                            "HC": {"0": [o(2.30, 2.50), o(1.60, 1.55)]},
+                            "HC": {"0": [o(2.25, 2.50), o(1.72, 1.55)]},
                             "BTTS": [o(1.70, 1.75), o(2.00, 1.97)],
                         },
                         "3",
@@ -769,11 +1070,11 @@ def make_demo(sport_key):
                                 "3.5": [o(4.50, 3.00), o(1.20, 1.40)],
                             },
                             "HC": {"-1": [o(2.15, 2.15), o(1.77, 1.77)]},
-                            "BTTS": [o(1.61, 1.61), o(2.25, 2.25)],
+                            "BTTS": [o(1.95, 1.65), o(1.85, 2.25)],
                         },
                         "3",
                         3,
-                        0,
+                        1,
                     )
                 ],
             },
@@ -809,13 +1110,10 @@ def make_demo(sport_key):
                         "Ak Bars",
                         "CSKA Moscow",
                         {
-                            "1X2": [o(2.80, 2.30), o(4.10, 3.90), o(1.22, 1.88)],
-                            "12": [o(2.34, 2.10), o(1.60, 1.80)],
-                            "TOTAL": {
-                                "4.5": [o(3.34, 1.55), o(1.30, 2.40)],
-                                "5.5": [o(2.40, 2.20), o(1.50, 1.60)],
-                            },
-                            "HC": {"1.5": [o(1.40, 1.45), o(2.77, 2.70)]},
+                            "1X2": [o(2.80, 2.30), o(4.10, 3.90), o(1.50, 1.88)],
+                            "12": [o(2.34, 2.05), o(1.60, 1.80)],
+                            "TOTAL": {"4.5": [o(3.34, 1.55), o(1.30, 2.40)]},
+                            "HC": {"1.5": [o(1.75, 1.60), o(2.10, 2.35)]},
                         },
                         "3",
                         3,
@@ -834,14 +1132,14 @@ def make_demo(sport_key):
                         "Kubler J.",
                         "Djumhur D.",
                         {
-                            "12": [o(1.20, 1.85), o(4.40, 1.95)],
+                            "12": [o(1.45, 1.85), o(2.80, 1.95)],
                             "TOTAL": {"19.5": [o(1.90, 1.90), o(1.86, 1.86)]},
-                            "HC": {"-4.5": [o(1.86, 1.86), o(1.80, 1.80)]},
-                            "HCS": {"1.5": [o(1.04, 1.04), o(8.10, 8.10)]},
+                            "HC": {"-2.5": [o(1.75, 1.95), o(2.05, 1.80)]},
+                            "HCS": {"1.5": [o(1.50, 1.65), o(2.40, 2.10)]},
                         },
                         "3",
-                        2,
                         0,
+                        2,
                     )
                 ],
             }
@@ -876,13 +1174,13 @@ def make_demo(sport_key):
                         "Gaziantep Genclik",
                         "Yesilkent Spor",
                         {
-                            "12": [o(1.91, 1.91), o(1.22, 1.75)],
+                            "12": [o(2.40, 1.75), o(1.55, 2.05)],
                             "TOTAL": {"160.5": [o(1.90, 1.90), o(1.80, 1.80)]},
-                            "HCS": {"-1.5": [o(2.10, 2.10), o(1.70, 1.70)]},
+                            "HCS": {"-1.5": [o(2.35, 1.95), o(1.60, 1.85)]},
                         },
                         "3",
-                        0,
                         3,
+                        1,
                     )
                 ],
             }
@@ -960,10 +1258,44 @@ def render_match_card(m, tz, hl_set=None):
     )
 
 
+def render_prediction_card(p):
+    pts = p["score_pts"]
+    tier_cls = "tier-hi" if pts >= 75 else ("tier-mid" if pts >= 60 else "tier-lo")
+    cons_badge = '<span class="tag-cons">✅ Çift Onaylı</span>' if p["consensus"] else '<span class="tag-single">Tek Market</span>'
+    trap_badge = '<span class="tag-trap">⚠️ Tuzak Karşıtı</span>' if "Tuzak" in p["signal"] else f'<span class="tag-sig">{html.escape(p["signal"])}</span>'
+    res_badge = ""
+    if p["won"] is True:
+        res_badge = f'<span class="tag-win">✅ {html.escape(p["match_score"])}</span>'
+    elif p["won"] is False:
+        res_badge = f'<span class="tag-lose">❌ {html.escape(p["match_score"])}</span>'
+    elif p["match_score"] != "-":
+        res_badge = f'<span class="tag-pend">⏳ {html.escape(p["match_score"])}</span>'
+
+    st.markdown(
+        f"""
+        <div class="p-card {tier_cls}">
+          <div class="p-head">
+            <span class="p-lg">{html.escape(p["league"])} · {html.escape(p["time"])}</span>
+            <span class="p-score-badge">Güven {pts}/100</span>
+          </div>
+          <div class="p-match">{html.escape(p["home"])} — {html.escape(p["away"])}</div>
+          <div class="p-pick-row">
+            <span class="p-pick">🎯 {html.escape(p["outcome"])}</span>
+            <span class="p-odds">{p["open"]:.2f} → <b>{p["cur"]:.2f}</b> <small>(ΔP +{p["dp"]:.1f}%)</small></span>
+            {res_badge}
+          </div>
+          <div class="p-tags">{cons_badge} {trap_badge}</div>
+          <div class="p-reason">{html.escape(p["reasons"])}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 # ========================================================== STREAMLIT ARAYÜZÜ
 def main():
     st.set_page_config(
-        page_title="Progruz Oran Tarayıcı",
+        page_title="Progruz Oran & Tahmin Tarayıcı",
         page_icon="📉",
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -1025,13 +1357,67 @@ def main():
             font-size: 0.86rem;
             margin: 12px 0 6px 0;
         }
+        .p-card {
+            background: #141f31;
+            border: 1px solid #2b4066;
+            border-left: 5px solid #3498db;
+            border-radius: 10px;
+            padding: 11px 13px;
+            margin-bottom: 10px;
+        }
+        .p-card.tier-hi { border-left-color: #2ecc71; }
+        .p-card.tier-mid { border-left-color: #f5c542; }
+        .p-card.tier-lo { border-left-color: #6c82a3; }
+        .p-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 4px;
+        }
+        .p-lg { color: #9ab0cc; font-size: 0.78rem; font-weight: 600; }
+        .p-score-badge {
+            background: #0a1119;
+            color: #f5c542;
+            padding: 2px 8px;
+            border-radius: 99px;
+            font-size: 0.76rem;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+        .p-match { color: #f2f6fc; font-size: 0.98rem; font-weight: 700; margin-bottom: 7px; }
+        .p-pick-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 7px;
+        }
+        .p-pick {
+            background: #1f3b5c;
+            color: #ffffff;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-weight: 700;
+            font-size: 0.88rem;
+        }
+        .p-odds { color: #d5e2f5; font-size: 0.86rem; }
+        .p-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 5px; }
+        .tag-cons { background: #143d2b; color: #52e09b; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; font-weight: 600; }
+        .tag-single { background: #223047; color: #9ab0cc; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; }
+        .tag-sig { background: #1e2d47; color: #8ab4f8; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; }
+        .tag-trap { background: #472b15; color: #ffb74d; padding: 2px 7px; border-radius: 5px; font-size: 0.74rem; font-weight: 600; }
+        .tag-win { background: #143d2b; color: #2ecc71; padding: 2px 8px; border-radius: 5px; font-size: 0.8rem; font-weight: 700; }
+        .tag-lose { background: #42181d; color: #ff6b6b; padding: 2px 8px; border-radius: 5px; font-size: 0.8rem; font-weight: 700; }
+        .tag-pend { background: #223047; color: #f5c542; padding: 2px 8px; border-radius: 5px; font-size: 0.8rem; font-weight: 700; }
+        .p-reason { color: #8ea2be; font-size: 0.78rem; }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    st.title("📉 Progruz — Oran Hareketi ve ROI Tarayıcı")
-    st.caption("Flashscore / Soccerstand açılış–güncel oran değişimlerini tarar ve geçmiş maçlarda ROI hesaplar.")
+    st.title("📉 Progruz — Oran Hareketi & Otomatik Tahmin")
+    st.caption("Flashscore / Soccerstand açılış–güncel oran kaymalarını analiz eder, konsensüs tahminleri üretir ve ROI hesaplar.")
 
     if "cache" not in st.session_state:
         st.session_state["cache"] = {}
@@ -1126,49 +1512,7 @@ def main():
             pbar.empty()
             st.error(f"Veri çekilirken hata oluştu: {e}\n\nBağlantı Testi butonunu kullanarak detayları görebilirsiniz.")
 
-    # ---------- 2. FİLTRE PANELİ
-    st.divider()
-    with st.expander("🎯 Oran Hareketi Filtreleri (Yükseliş / Düşüş)", expanded=True):
-        fc1, fc2 = st.columns(2)
-        with fc1:
-            st.markdown("**🟢 Yükseliş (Tuzak / Oran Artışı)**")
-            r_col1, r_col2 = st.columns(2)
-            rA_txt = r_col1.text_input("Açılış en fazla (≤)", key="rA", placeholder="örn. 1.30")
-            rB_txt = r_col2.text_input("Güncel en az (≥)", key="rB", placeholder="örn. 1.80")
-        with fc2:
-            st.markdown("**🔴 Düşüş (Yüklenme / Progruz)**")
-            f_col1, f_col2 = st.columns(2)
-            fC_txt = f_col1.text_input("Açılış en az (≥)", key="fC", placeholder="örn. 2.20")
-            fD_txt = f_col2.text_input("Güncel en fazla (≤)", key="fD", placeholder="örn. 1.70")
-
-        m_col1, m_col2, m_col3 = st.columns([2, 1, 1])
-        with m_col1:
-            mk_label = st.selectbox("Market Filtresi", [n for n, _ in MARKET_FILTERS])
-        with m_col2:
-            st.write("")
-            btn_apply = st.button("Filtreyi Uygula", type="primary", use_container_width=True)
-        with m_col3:
-            st.write("")
-            btn_reset = st.button("Sıfırla", use_container_width=True)
-
-    if btn_apply:
-        rA, rB, fC, fD = num(rA_txt), num(rB_txt), num(fC_txt), num(fD_txt)
-        rise = (rA, rB) if (rA is not None or rB is not None) else None
-        fall = (fC, fD) if (fC is not None or fD is not None) else None
-        if not rise and not fall:
-            st.warning("En az bir yükseliş veya düşüş kriteri girin.")
-        else:
-            st.session_state["filter_cfg"] = {
-                "rise": rise,
-                "fall": fall,
-                "markets": dict(MARKET_FILTERS)[mk_label],
-                "mk_label": mk_label,
-            }
-
-    if btn_reset:
-        st.session_state["filter_cfg"] = None
-
-    # ---------- 3. SONUÇLAR VE LİSTELER
+    # ---------- VERİ KONTROLÜ
     leagues = st.session_state["cache"].get(cache_key)
     if leagues is None:
         st.info(
@@ -1181,33 +1525,179 @@ def main():
     mode_tag = " · 🧪 DEMO" if st.session_state["is_demo"] else ""
     st.caption(f"Aktif veri: **{sport_label}** | {day_labels[day_off]} | Toplam **{total_loaded}** maç{mode_tag}")
 
-    fcfg = st.session_state["filter_cfg"]
-    rows, matched_ids = ([], set())
-    hl_map = {}
+    tab_auto, tab_filter, tab_all = st.tabs(
+        ["🤖 Otomatik Tahminler", "🎯 Manuel Filtre & ROI", "📋 Tüm Maçlar"]
+    )
 
-    if fcfg:
-        rows, matched_ids = filter_matches(
+    # ====================================================== SEKME 1: OTOMATİK TAHMİNLER
+    with tab_auto:
+        with st.expander("🎛️ Otomatik Tahmin Ayarları", expanded=True):
+            a1, a2, a3, a4 = st.columns(4)
+            with a1:
+                min_odds = st.number_input("Min. Güncel Oran", min_value=1.10, max_value=5.00, value=1.45, step=0.05)
+            with a2:
+                max_odds = st.number_input("Maks. Güncel Oran", min_value=1.30, max_value=15.00, value=3.50, step=0.10)
+            with a3:
+                min_dp = st.slider("Min. Olasılık Kayması (ΔP %)", 1.0, 20.0, 4.0, 0.5)
+            with a4:
+                min_score = st.slider("Min. Güven Puanı", 20, 90, 55, 5)
+
+            o1, o2, o3, o4 = st.columns(4)
+            with o1:
+                status_opt = st.selectbox(
+                    "Maç Durumu",
+                    [("all", "Tümü (Backtest dahil)"), ("upcoming", "Sadece Başlamamış"), ("finished", "Sadece Bitmiş")],
+                    index=0,
+                    format_func=lambda x: x[1],
+                )[0]
+            with o2:
+                only_cons = st.checkbox("Sadece Çift Onaylı", value=False, help="İki ilişkili marketin aynı yönde hareket ettiği maçlar.")
+            with o3:
+                inc_traps = st.checkbox("Tuzak Favori Karşıtı", value=True, help="Sert yükselen favorilere karşı rakip handikap önerir.")
+            with o4:
+                one_per = st.checkbox("Maç başına en güçlü 1 tahmin", value=True)
+
+        preds = generate_auto_predictions(
             sport_key,
             leagues,
-            rise=fcfg["rise"],
-            fall=fcfg["fall"],
-            markets=fcfg["markets"],
             tz=tz,
+            min_odds=float(min_odds),
+            max_odds=float(max_odds),
+            min_dp=float(min_dp),
+            min_score=int(min_score),
+            only_consensus=only_cons,
+            include_traps=inc_traps,
+            status_mode=status_opt,
+            one_per_match=one_per,
         )
-        for lg in leagues:
-            for m in lg["matches"]:
-                hits = set()
-                for mk, ln, i, (o, c) in iter_cells(m["odds"], fcfg["markets"]):
-                    if qualifies(o, c, fcfg["rise"], fcfg["fall"]):
-                        hits.add((mk, ln, i))
-                if hits:
-                    hl_map[m["id"]] = hits
 
-    tab_filter, tab_all = st.tabs(["🎯 Filtre Sonuçları & ROI", "📋 Tüm Maçlar (Lig Görünümü)"])
+        if not preds:
+            st.warning(
+                "Bu eşiklerle eşleşen otomatik tahmin bulunamadı. "
+                "**Min. Olasılık Kayması** veya **Min. Güven Puanı** değerlerini biraz düşürmeyi deneyin."
+            )
+        else:
+            ev = [p for p in preds if p["won"] is not None]
+            wins = sum(1 for p in ev if p["won"])
+            win_pct = (100.0 * wins / len(ev)) if ev else None
+            roi = (sum((p["cur"] - 1.0) if p["won"] else -1.0 for p in ev) / len(ev) * 100.0) if ev else None
+            cons_cnt = sum(1 for p in preds if p["consensus"])
 
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Üretilen Tahmin", len(preds))
+            m2.metric("Çift Onaylı", cons_cnt)
+            m3.metric("İsabet", f"{wins}/{len(ev)} (%{win_pct:.0f})" if ev else "Bekliyor")
+            m4.metric("Oto-ROI (Güncel)", f"{roi:+.1f}%" if roi is not None else "-")
+
+            st.download_button(
+                "📥 Otomatik Tahminleri CSV (Excel) Olarak İndir",
+                data=build_auto_csv(preds),
+                file_name=f"progruz_oto_tahmin_{sport_key}_{day_off:+d}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+            view_mode = st.radio(
+                "Görünüm",
+                ["Kart Görünümü (Mobil)", "Özet Tablo"],
+                horizontal=True,
+                label_visibility="collapsed",
+            )
+
+            if view_mode == "Kart Görünümü (Mobil)":
+                for p in preds:
+                    render_prediction_card(p)
+            else:
+                tbl = []
+                for p in preds:
+                    res_icon = {True: "✅", False: "❌", None: "⏳"}[p["won"]]
+                    tbl.append(
+                        {
+                            "Güven": f"{p['score_pts']}/100",
+                            "Onay": "✅ Çift" if p["consensus"] else "Tek",
+                            "Saat": p["time"],
+                            "Maç": p["match"],
+                            "Tahmin": p["outcome"],
+                            "Oran": f"{p['open']:.2f} → {p['cur']:.2f}",
+                            "ΔP": f"+{p['dp']:.1f}%",
+                            "Sinyal": p["signal"],
+                            "Skor": p["match_score"],
+                            "Sonuç": res_icon,
+                        }
+                    )
+                st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+            st.caption(
+                "Not: Çeyrek handikaplar (.25 / .75) ve iade (push) sonuçları isabet/ROI sayımına dahil edilmez. "
+                "Yüksek güven puanlı maçlarda son karar öncesi kadro eksiklerini kontrol etmeniz önerilir."
+            )
+
+    # ====================================================== SEKME 2: MANUEL FİLTRE & ROI
     with tab_filter:
+        with st.expander("🎯 Oran Hareketi Filtreleri (Yükseliş / Düşüş)", expanded=True):
+            fc1, fc2 = st.columns(2)
+            with fc1:
+                st.markdown("**🟢 Yükseliş (Tuzak / Oran Artışı)**")
+                r_col1, r_col2 = st.columns(2)
+                rA_txt = r_col1.text_input("Açılış en fazla (≤)", key="rA", placeholder="örn. 1.30")
+                rB_txt = r_col2.text_input("Güncel en az (≥)", key="rB", placeholder="örn. 1.80")
+            with fc2:
+                st.markdown("**🔴 Düşüş (Yüklenme / Progruz)**")
+                f_col1, f_col2 = st.columns(2)
+                fC_txt = f_col1.text_input("Açılış en az (≥)", key="fC", placeholder="örn. 2.20")
+                fD_txt = f_col2.text_input("Güncel en fazla (≤)", key="fD", placeholder="örn. 1.70")
+
+            m_col1, m_col2, m_col3 = st.columns([2, 1, 1])
+            with m_col1:
+                mk_label = st.selectbox("Market Filtresi", [n for n, _ in MARKET_FILTERS])
+            with m_col2:
+                st.write("")
+                btn_apply = st.button("Filtreyi Uygula", type="primary", use_container_width=True)
+            with m_col3:
+                st.write("")
+                btn_reset = st.button("Sıfırla", use_container_width=True)
+
+        if btn_apply:
+            rA, rB, fC, fD = num(rA_txt), num(rB_txt), num(fC_txt), num(fD_txt)
+            rise = (rA, rB) if (rA is not None or rB is not None) else None
+            fall = (fC, fD) if (fC is not None or fD is not None) else None
+            if not rise and not fall:
+                st.warning("En az bir yükseliş veya düşüş kriteri girin.")
+            else:
+                st.session_state["filter_cfg"] = {
+                    "rise": rise,
+                    "fall": fall,
+                    "markets": dict(MARKET_FILTERS)[mk_label],
+                    "mk_label": mk_label,
+                }
+
+        if btn_reset:
+            st.session_state["filter_cfg"] = None
+
+        fcfg = st.session_state["filter_cfg"]
+        rows, matched_ids = ([], set())
+        hl_map = {}
+
+        if fcfg:
+            rows, matched_ids = filter_matches(
+                sport_key,
+                leagues,
+                rise=fcfg["rise"],
+                fall=fcfg["fall"],
+                markets=fcfg["markets"],
+                tz=tz,
+            )
+            for lg in leagues:
+                for m in lg["matches"]:
+                    hits = set()
+                    for mk, ln, i, (o, c) in iter_cells(m["odds"], fcfg["markets"]):
+                        if qualifies(o, c, fcfg["rise"], fcfg["fall"]):
+                            hits.add((mk, ln, i))
+                    if hits:
+                        hl_map[m["id"]] = hits
+
         if not fcfg:
-            st.info("Filtre uygulandığında eşleşen oran hareketleri, başarı yüzdesi ve ROI istatistikleri burada görünür.")
+            st.info("Özel oran aralığı girdiğinizde eşleşen hareketler ve ROI istatistikleri burada görünür.")
         elif not rows:
             st.warning("Girdiğiniz kriterlere uyan oran hareketi bulunamadı.")
         else:
@@ -1258,6 +1748,7 @@ def main():
                 for m in ms:
                     render_match_card(m, tz, hl_map.get(m["id"]))
 
+    # ====================================================== SEKME 3: TÜM MAÇLAR
     with tab_all:
         q_search = st.text_input("🔎 Lig veya takım ara", placeholder="örn. Premier League, Galatasaray...")
         q_low = q_search.strip().lower()
