@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 PROGRUZ TARAYICI — Flashscore / Soccerstand Oran Hareketi ve ROI Analizi
-Streamlit Cloud ve mobil tarayıcı uyumlu tek dosyalık Türkçe sürüm.
+Streamlit Cloud ve mobil tarayıcı uyumlu tek dosyalık Türkçe sürüm (v2: 1X2 & Handikap düzeltmeli).
 """
 import csv
 import datetime as dt
@@ -103,6 +103,15 @@ def fmt_line(v):
     return "%g" % f
 
 
+def fmt_signed(v):
+    f = num(v)
+    if f is None:
+        return str(v)
+    if f == 0:
+        return "0"
+    return f"+{f:g}" if f > 0 else f"{f:g}"
+
+
 def _int(v):
     try:
         return int(v)
@@ -137,6 +146,18 @@ def default_line(lines):
     )
 
 
+def format_outcome_label(mk, ln, idx):
+    base = OUTCOME_NAME[mk][idx]
+    if not ln:
+        return base
+    if mk in ("HC", "HCS"):
+        L = num(ln)
+        if L is not None:
+            side_l = fmt_signed(L if idx == 0 else -L)
+            return f"{base} ({side_l})"
+    return f"{base} ({ln})"
+
+
 # ========================================================== FLASHSCORE PARSER
 def parse_fields(section):
     out = {}
@@ -156,6 +177,8 @@ def parse_list_feed(raw):
             leagues.append(cur)
             continue
         if "AA" in f and cur is not None and f.get("AE"):
+            home_ids = [f[k] for k in ("PX", "JA", "FH") if f.get(k)]
+            away_ids = [f[k] for k in ("PY", "JB", "FK") if f.get(k)]
             cur["matches"].append(
                 {
                     "id": f["AA"],
@@ -165,6 +188,8 @@ def parse_list_feed(raw):
                     "away": f.get("AF", ""),
                     "hs": _int(f.get("AG")),
                     "as": _int(f.get("AH")),
+                    "home_ids": home_ids,
+                    "away_ids": away_ids,
                     "odds": {},
                 }
             )
@@ -189,24 +214,97 @@ def _pair(e):
     return [o if o is not None else v, v]
 
 
-def _line_of(e):
+def _line_val(e):
     h = e.get("handicap")
     if isinstance(h, dict):
         h = h.get("value")
-    return fmt_line(h) if h not in (None, "") else None
+    return num(h) if h not in (None, "") else None
 
 
-def _group_lines(entries, first, second):
+def _side_of(e, home_ids, away_ids):
+    sel = (e.get("selection") or e.get("winner") or "").upper()
+    if sel in ("HOME", "1"):
+        return "HOME"
+    if sel in ("AWAY", "2"):
+        return "AWAY"
+    if sel in ("DRAW", "X"):
+        return "DRAW"
+    if "eventParticipantId" in e:
+        epid = e.get("eventParticipantId")
+        if epid is None or str(epid).strip() == "":
+            return "DRAW"
+        s_epid = str(epid)
+        if s_epid in home_ids:
+            return "HOME"
+        if s_epid in away_ids:
+            return "AWAY"
+    return None
+
+
+def _parse_1x2(ents, home_ids, away_ids):
+    home = draw = away = None
+    unmatched = []
+    for e in ents:
+        p = _pair(e)
+        if p is None:
+            continue
+        side = _side_of(e, home_ids, away_ids)
+        if side == "HOME" and home is None:
+            home = p
+        elif side == "DRAW" and draw is None:
+            draw = p
+        elif side == "AWAY" and away is None:
+            away = p
+        else:
+            unmatched.append(p)
+    for p in unmatched:
+        if home is None:
+            home = p
+        elif away is None:
+            away = p
+        elif draw is None:
+            draw = p
+    if home and draw and away:
+        return [home, draw, away]
+    return None
+
+
+def _parse_12(ents, home_ids, away_ids):
+    home = away = None
+    unmatched = []
+    for e in ents:
+        p = _pair(e)
+        if p is None:
+            continue
+        side = _side_of(e, home_ids, away_ids)
+        if side == "HOME" and home is None:
+            home = p
+        elif side == "AWAY" and away is None:
+            away = p
+        else:
+            unmatched.append(p)
+    for p in unmatched:
+        if home is None:
+            home = p
+        elif away is None:
+            away = p
+    if home and away:
+        return [home, away]
+    return None
+
+
+def _group_totals(entries):
     groups = {}
     for e in entries:
-        ln, p = _line_of(e), _pair(e)
-        if ln is None or p is None:
+        hv, p = _line_val(e), _pair(e)
+        if hv is None or p is None:
             continue
+        ln = fmt_line(hv)
         sel = (e.get("selection") or "").upper()
         g = groups.setdefault(ln, [None, None, []])
-        if sel in first:
+        if sel == "OVER":
             g[0] = p
-        elif sel in second:
+        elif sel == "UNDER":
             g[1] = p
         else:
             g[2].append(p)
@@ -222,7 +320,51 @@ def _group_lines(entries, first, second):
     return out
 
 
-def parse_odds(js, sport, pref_ids=()):
+def _group_handicap(entries, home_ids, away_ids):
+    """Ev sahibi baremine göre karşıt işaretli (Ev -1.5 / Dep +1.5) eşleştirme yapar."""
+    groups_opp = {}
+    groups_same = {}
+    identified_any = False
+
+    for e in entries:
+        hv, p = _line_val(e), _pair(e)
+        if hv is None or p is None:
+            continue
+        side = _side_of(e, home_ids, away_ids)
+        if side == "HOME":
+            identified_any = True
+            ln = fmt_line(hv)
+            groups_opp.setdefault(ln, [None, None])[0] = p
+            groups_same.setdefault(ln, [None, None])[0] = p
+        elif side == "AWAY":
+            identified_any = True
+            ln_opp = fmt_line(-hv)
+            ln_same = fmt_line(hv)
+            groups_opp.setdefault(ln_opp, [None, None])[1] = p
+            groups_same.setdefault(ln_same, [None, None])[1] = p
+
+    out = {ln: pair for ln, pair in groups_opp.items() if pair[0] and pair[1]}
+    if out:
+        return out
+
+    # Eğer büro iki tarafı da aynı işaretle gönderiyorsa yedek olarak kabul et
+    if identified_any:
+        out_same = {ln: pair for ln, pair in groups_same.items() if pair[0] and pair[1]}
+        if out_same:
+            return out_same
+
+    # Kimlik eşleşmesi hiç yoksa ham barem çiftine düş
+    raw_g = {}
+    for e in entries:
+        hv, p = _line_val(e), _pair(e)
+        if hv is None or p is None:
+            continue
+        ln = fmt_line(hv)
+        raw_g.setdefault(ln, []).append(p)
+    return {ln: ps[:2] for ln, ps in raw_g.items() if len(ps) >= 2}
+
+
+def parse_odds(js, sport, pref_ids=(), home_ids=(), away_ids=()):
     ev = ((js or {}).get("data") or {}).get("findOddsByEventId") or {}
     items = ev.get("odds") or []
     if not items:
@@ -238,6 +380,9 @@ def parse_odds(js, sport, pref_ids=()):
         inner = b.get("bookmaker") or {}
         if inner.get("id") is not None:
             names[str(inner["id"])] = inner.get("name")
+
+    h_set = {str(x) for x in home_ids if x}
+    a_set = {str(x) for x in away_ids if x}
     best = {}
 
     def put(key, rank, data):
@@ -245,19 +390,19 @@ def parse_odds(js, sport, pref_ids=()):
             best[key] = (rank, data)
 
     combos = set()
+    raw_samples = {}
     for it in by_bk[bk]:
         bt = (it.get("bettingType") or "").upper()
         sc = it.get("bettingScope") or ""
         ents = it.get("odds") or []
         combos.add((bt, sc))
+        if bt in ("HOME_DRAW_AWAY", "ASIAN_HANDICAP", "HANDICAP") and bt not in raw_samples:
+            raw_samples[bt] = ents[:4]
+
         if bt == "HOME_DRAW_AWAY" and len(ents) >= 3:
-            ps = [_pair(e) for e in ents[:3]]
-            if all(ps):
-                put("1X2", scope_rank(sc, sport, "1X2"), ps)
+            put("1X2", scope_rank(sc, sport, "1X2"), _parse_1x2(ents, h_set, a_set))
         elif bt == "HOME_AWAY" and len(ents) >= 2:
-            ps = [_pair(e) for e in ents[:2]]
-            if all(ps):
-                put("12", scope_rank(sc, sport, "12"), ps)
+            put("12", scope_rank(sc, sport, "12"), _parse_12(ents, h_set, a_set))
         elif bt == "BOTH_TEAMS_TO_SCORE":
             yes = no = None
             for e in ents:
@@ -271,13 +416,18 @@ def parse_odds(js, sport, pref_ids=()):
             if yes and no:
                 put("BTTS", scope_rank(sc, sport, "BTTS"), [yes, no])
         elif bt == "OVER_UNDER":
-            put("TOTAL", scope_rank(sc, sport, "TOTAL"), _group_lines(ents, ("OVER",), ("UNDER",)))
+            put("TOTAL", scope_rank(sc, sport, "TOTAL"), _group_totals(ents))
         elif bt in ("ASIAN_HANDICAP", "HANDICAP"):
             is_sets = "SET" in sc.upper() and sport in ("tennis", "volleyball")
             key = "HCS" if is_sets else "HC"
-            put(key, scope_rank(sc, sport, key), _group_lines(ents, ("HOME", "1"), ("AWAY", "2")))
+            put(key, scope_rank(sc, sport, key), _group_handicap(ents, h_set, a_set))
+
     odds = {k: v[1] for k, v in best.items()}
-    return odds, {"bookmaker": names.get(bk, bk), "combos": sorted(combos)}
+    return odds, {
+        "bookmaker": names.get(bk, bk),
+        "combos": sorted(combos),
+        "raw_samples": raw_samples,
+    }
 
 
 # ========================================================== AĞ İSTEKLERİ
@@ -346,7 +496,13 @@ def fetch_single_sport(cfg, sport_key, day, tz, max_matches=0, progress_bar=None
 
     def _work(m):
         try:
-            odds, _ = parse_odds(fetch_odds_raw(cfg, m["id"]), sport_key, cfg["bookmaker_ids"])
+            odds, _ = parse_odds(
+                fetch_odds_raw(cfg, m["id"]),
+                sport_key,
+                cfg["bookmaker_ids"],
+                m.get("home_ids", ()),
+                m.get("away_ids", ()),
+            )
             return m, odds, False
         except Exception:
             return m, {}, True
@@ -381,12 +537,26 @@ def run_diagnostics(cfg, sport_key, day=0, tz=3):
     if not n:
         lines.append("Uyarı: Liste boş döndü. Bölge, x-fsign veya ağ bağlantısını kontrol edin.")
         return "\n".join(lines)
+
     m = next((x for lg in leagues for x in lg["matches"] if x["status"] != "3"), leagues[0]["matches"][0])
     lines.append(f"Örnek maç: {m['home']} - {m['away']} (ID: {m['id']})")
+    lines.append(f"Feed Kimlikleri -> Ev: {m.get('home_ids')} | Dep: {m.get('away_ids')}")
+
     js = fetch_odds_raw(cfg, m["id"])
-    odds, info = parse_odds(js, sport_key, cfg["bookmaker_ids"])
+    odds, info = parse_odds(js, sport_key, cfg["bookmaker_ids"], m.get("home_ids", ()), m.get("away_ids", ()))
     lines.append(f"Seçilen büro: {info.get('bookmaker', 'Yok')}")
     lines.append("Bulunan marketler: " + (", ".join(odds.keys()) or "YOK"))
+    if "1X2" in odds:
+        lines.append(f"Ayrıştırılan 1X2 [1, X, 2]: {odds['1X2']}")
+    if "HC" in odds:
+        dl = default_line(odds["HC"])
+        lines.append(f"Ayrıştırılan Ana Handikap ({dl}): {odds['HC'].get(dl)}")
+
+    samples = info.get("raw_samples") or {}
+    if samples:
+        lines.append("\n--- HAM ORAN ALANLARI (KONTROL) ---")
+        for bt, ents in samples.items():
+            lines.append(f"[{bt}]: {json.dumps(ents, ensure_ascii=False)}")
     return "\n".join(lines)
 
 
@@ -466,7 +636,7 @@ def filter_matches(sport_key, leagues, rise=None, fall=None, markets=None, tz=3)
                         "match": f"{m['home']} - {m['away']}",
                         "market": MARKET_NAME[mk],
                         "line": ln or "",
-                        "outcome": OUTCOME_NAME[mk][i] + (f" ({ln})" if ln else ""),
+                        "outcome": format_outcome_label(mk, ln, i),
                         "open": o,
                         "cur": c,
                         "diff": diff,
@@ -535,6 +705,8 @@ def make_demo(sport_key):
             "away": away,
             "hs": hs,
             "as": as_,
+            "home_ids": [],
+            "away_ids": [],
             "odds": odds,
         }
 
@@ -643,7 +815,7 @@ def make_demo(sport_key):
                                 "4.5": [o(3.34, 1.55), o(1.30, 2.40)],
                                 "5.5": [o(2.40, 2.20), o(1.50, 1.60)],
                             },
-                            "HC": {"+1.5": [o(1.40, 1.45), o(2.77, 2.70)]},
+                            "HC": {"1.5": [o(1.40, 1.45), o(2.77, 2.70)]},
                         },
                         "3",
                         3,
@@ -665,7 +837,7 @@ def make_demo(sport_key):
                             "12": [o(1.20, 1.85), o(4.40, 1.95)],
                             "TOTAL": {"19.5": [o(1.90, 1.90), o(1.86, 1.86)]},
                             "HC": {"-4.5": [o(1.86, 1.86), o(1.80, 1.80)]},
-                            "HCS": {"+1.5": [o(1.04, 1.04), o(8.10, 8.10)]},
+                            "HCS": {"1.5": [o(1.04, 1.04), o(8.10, 8.10)]},
                         },
                         "3",
                         2,
@@ -763,8 +935,13 @@ def render_match_card(m, tz, hl_set=None):
             ln = chosen or default_line(lines)
             if ln in lines:
                 names = OUTCOME_NAME[mk]
+                L = num(ln)
                 for idx, pair in enumerate(lines[ln]):
-                    lbl = f"{names[idx]} {ln}" if mk == "TOTAL" else f"{prefix}{names[idx]} ({ln})"
+                    if mk == "TOTAL":
+                        lbl = f"{names[idx]} {ln}"
+                    else:
+                        side_l = fmt_signed(L if idx == 0 else -L) if L is not None else ln
+                        lbl = f"{prefix}{names[idx]} ({side_l})"
                     pills.append(badge_html(lbl, pair, (mk, ln, idx) in hl_set))
 
     pills_html = "".join(pills) if pills else '<span class="muted">Oran verisi yok</span>'
@@ -885,7 +1062,11 @@ def main():
     with st.expander("⚙️ Gelişmiş Ayarlar (Büro ID, Hız Limiti, Bağlantı)", expanded=False):
         ac1, ac2, ac3 = st.columns(3)
         with ac1:
-            bk_raw = st.text_input("Tercih Edilen Büro ID'leri", value="16", help="Virgülle ayırın. Bulunamazsa en çok market sunan büro seçilir.")
+            bk_raw = st.text_input(
+                "Tercih Edilen Büro ID'leri",
+                value="16",
+                help="Virgülle ayırın. Bulunamazsa en çok market sunan büro seçilir.",
+            )
             workers = st.slider("Paralel İstek Sayısı", 2, 12, 6)
         with ac2:
             geo_code = st.text_input("Geo Kodu", value=DEFAULT_CFG["geo_code"])
@@ -913,7 +1094,7 @@ def main():
     cache_key = (sport_key, day_off, tz)
 
     if btn_diag:
-        with st.spinner("Flashscore bağlantısı test ediliyor..."):
+        with st.spinner("Flashscore bağlantısı ve ham alanlar kontrol ediliyor..."):
             try:
                 report = run_diagnostics(cfg, sport_key, day_off, tz)
                 st.code(report, language="text")
@@ -929,7 +1110,9 @@ def main():
     if btn_load:
         pbar = st.progress(0.0, text="Başlatılıyor...")
         try:
-            leagues, errs = fetch_single_sport(cfg, sport_key, day_off, tz, max_matches=int(max_matches), progress_bar=pbar)
+            leagues, errs = fetch_single_sport(
+                cfg, sport_key, day_off, tz, max_matches=int(max_matches), progress_bar=pbar
+            )
             st.session_state["cache"][cache_key] = leagues
             st.session_state["active_key"] = cache_key
             st.session_state["is_demo"] = False
