@@ -21,33 +21,30 @@ jobs:
       - name: VBA ve Sayfalari Incele
         run: |
           python - << 'EOF'
-          import zipfile
           import subprocess
           from pyxlsb import open_workbook
 
           xlsb = "Будет_гол_06.12.26.xlsb"
-          with zipfile.ZipFile(xlsb, "r") as z:
-              print("ARSIV:", z.namelist())
-              if "xl/vbaProject.bin" in z.namelist():
-                  with open("vbaProject.bin", "wb") as f:
-                      f.write(z.read("xl/vbaProject.bin"))
-                  print("vbaProject.bin cikarildi.")
 
-          res = subprocess.run(["olevba", "vbaProject.bin"], capture_output=True, text=True)
-          print("=== OLEVBA STDOUT ===")
+          res = subprocess.run(["olevba", "--reveal", "vbaProject.bin"], capture_output=True, text=True)
+          print("=== OLEVBA REVEAL ===")
           print(res.stdout)
-          print("=== OLEVBA STDERR ===")
-          print(res.stderr)
+          if res.stderr:
+              print("=== OLEVBA STDERR ===")
+              print(res.stderr)
 
           with open_workbook(xlsb) as wb:
-              print("=== SAYFALAR ===", wb.sheets)
+              print("=== TUM SAYFALAR ===", wb.sheets)
               for s in wb.sheets:
-                  print(f"--- {s} ---")
+                  print(f"\n================ SAYFA: {s} ================")
                   with wb.get_sheet(s) as sh:
+                      non_empty = 0
                       for i, r in enumerate(sh.rows()):
-                          if i >= 12:
-                              break
-                          vals = [c.v for c in r[:12]]
+                          vals = [c.v for c in r[:20]]
                           if any(v is not None for v in vals):
-                              print(f"S{i+1}: {vals}")
+                              non_empty += 1
+                              if non_empty <= 25:
+                                  trimmed = [v for v in vals if v is not None][:12]
+                                  print(f"S{i+1}: {trimmed}")
+                      print(f"Toplam dolu satir sayisi: {non_empty}")
           EOF
