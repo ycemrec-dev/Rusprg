@@ -16,25 +16,14 @@ jobs:
           python-version: "3.11"
 
       - name: Paketleri Kur
-        run: pip install oletools pyxlsb
+        run: pip install pyxlsb
 
-      - name: VBA ve Sayfalari Incele
+      - name: Sayfalari Incele
         run: |
           python - << 'EOF'
-          import zipfile, subprocess
           from pyxlsb import open_workbook
 
           xlsb = "Будет_гол_06.12.26.xlsb"
-          with zipfile.ZipFile(xlsb, "r") as z:
-              if "xl/vbaProject.bin" in z.namelist():
-                  with open("vba_extracted.bin", "wb") as f:
-                      f.write(z.read("xl/vbaProject.bin"))
-                  res = subprocess.run(["olevba", "--deobf", "vba_extracted.bin"], capture_output=True, text=True)
-                  lines = [ln for ln in res.stdout.splitlines() if "http" in ln.lower() or "sub " in ln.lower() or "function " in ln.lower() or "xmlhttp" in ln.lower() or "sheet" in ln.lower() or "odd" in ln.lower()]
-                  print("=== VBA OZET ===")
-                  for ln in lines[:60]:
-                      print(ln[:160])
-
           with open_workbook(xlsb) as wb:
               print("=== SAYFALAR ===")
               for s in wb.sheets:
@@ -42,10 +31,10 @@ jobs:
                       count = 0
                       samples = []
                       for i, r in enumerate(sh.rows()):
-                          vals = [str(c.v)[:30] for c in r[:10] if c.v is not None]
+                          vals = [str(c.v)[:25] for c in r[:12] if c.v is not None]
                           if vals:
                               count += 1
-                              if len(samples) < 3:
-                                  samples.append(f"S{i+1}:{vals[:5]}")
+                              if len(samples) < 2:
+                                  samples.append(f"S{i+1}:{vals[:4]}")
                       print(f"{s} ({count} satir): {' | '.join(samples)}")
           EOF
