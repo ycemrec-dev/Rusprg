@@ -16,35 +16,35 @@ jobs:
           python-version: "3.11"
 
       - name: Paketleri Kur
-        run: pip install oletools pyxlsb pandas
+        run: pip install oletools pyxlsb
 
       - name: VBA ve Sayfalari Incele
         run: |
           python - << 'EOF'
-          import subprocess
+          import zipfile, subprocess
           from pyxlsb import open_workbook
 
           xlsb = "Будет_гол_06.12.26.xlsb"
-
-          res = subprocess.run(["olevba", "--reveal", "vbaProject.bin"], capture_output=True, text=True)
-          print("=== OLEVBA REVEAL ===")
-          print(res.stdout)
-          if res.stderr:
-              print("=== OLEVBA STDERR ===")
-              print(res.stderr)
+          with zipfile.ZipFile(xlsb, "r") as z:
+              if "xl/vbaProject.bin" in z.namelist():
+                  with open("vba_extracted.bin", "wb") as f:
+                      f.write(z.read("xl/vbaProject.bin"))
+                  res = subprocess.run(["olevba", "vba_extracted.bin"], capture_output=True, text=True)
+                  print("=== OLEVBA ===")
+                  print(res.stdout[-2000:])
 
           with open_workbook(xlsb) as wb:
-              print("=== TUM SAYFALAR ===", wb.sheets)
               for s in wb.sheets:
-                  print(f"\n================ SAYFA: {s} ================")
                   with wb.get_sheet(s) as sh:
-                      non_empty = 0
+                      rows = []
+                      count = 0
                       for i, r in enumerate(sh.rows()):
-                          vals = [c.v for c in r[:20]]
+                          vals = [c.v for c in r[:15]]
                           if any(v is not None for v in vals):
-                              non_empty += 1
-                              if non_empty <= 25:
-                                  trimmed = [v for v in vals if v is not None][:12]
-                                  print(f"S{i+1}: {trimmed}")
-                      print(f"Toplam dolu satir sayisi: {non_empty}")
+                              count += 1
+                              if len(rows) < 6:
+                                  rows.append(f"S{i+1}: {[v for v in vals if v is not None][:8]}")
+                      print(f"SAYFA [{s}] | Dolu satir: {count}")
+                      for item in rows:
+                          print(" ", item)
           EOF
