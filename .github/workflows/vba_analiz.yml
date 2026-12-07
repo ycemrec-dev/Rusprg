@@ -20,8 +20,9 @@ jobs:
 
       - name: VBA ve Sayfalari Incele
         run: |
-          python -c '
-          import zipfile, subprocess
+          python - << 'EOF'
+          import zipfile
+          import subprocess
           from pyxlsb import open_workbook
 
           xlsb = "Будет_гол_06.12.26.xlsb"
@@ -30,10 +31,12 @@ jobs:
               if "xl/vbaProject.bin" in z.namelist():
                   with open("vbaProject.bin", "wb") as f:
                       f.write(z.read("xl/vbaProject.bin"))
+                  print("vbaProject.bin cikarildi.")
 
           res = subprocess.run(["olevba", "vbaProject.bin"], capture_output=True, text=True)
-          print("=== OLEVBA CIKTISI ===")
+          print("=== OLEVBA STDOUT ===")
           print(res.stdout)
+          print("=== OLEVBA STDERR ===")
           print(res.stderr)
 
           with open_workbook(xlsb) as wb:
@@ -47,4 +50,4 @@ jobs:
                           vals = [c.v for c in r[:12]]
                           if any(v is not None for v in vals):
                               print(f"S{i+1}: {vals}")
-          '
+          EOF
