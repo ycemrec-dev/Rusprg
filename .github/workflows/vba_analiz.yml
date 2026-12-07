@@ -1,1 +1,50 @@
+name: VBA ve XLSB Analizi
 
+on:
+  workflow_dispatch:
+
+jobs:
+  analiz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu Cek
+        uses: actions/checkout@v4
+
+      - name: Python Kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Paketleri Kur
+        run: pip install oletools pyxlsb pandas
+
+      - name: VBA ve Sayfalari Incele
+        run: |
+          python -c '
+          import zipfile, subprocess
+          from pyxlsb import open_workbook
+
+          xlsb = "Будет_гол_06.12.26.xlsb"
+          with zipfile.ZipFile(xlsb, "r") as z:
+              print("ARSIV:", z.namelist())
+              if "xl/vbaProject.bin" in z.namelist():
+                  with open("vbaProject.bin", "wb") as f:
+                      f.write(z.read("xl/vbaProject.bin"))
+
+          res = subprocess.run(["olevba", "vbaProject.bin"], capture_output=True, text=True)
+          print("=== OLEVBA CIKTISI ===")
+          print(res.stdout)
+          print(res.stderr)
+
+          with open_workbook(xlsb) as wb:
+              print("=== SAYFALAR ===", wb.sheets)
+              for s in wb.sheets:
+                  print(f"--- {s} ---")
+                  with wb.get_sheet(s) as sh:
+                      for i, r in enumerate(sh.rows()):
+                          if i >= 12:
+                              break
+                          vals = [c.v for c in r[:12]]
+                          if any(v is not None for v in vals):
+                              print(f"S{i+1}: {vals}")
+          '
